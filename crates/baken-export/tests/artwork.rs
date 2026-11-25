@@ -200,6 +200,7 @@ fn artwork_beside_unchanged_audio_is_left_alone() {
 /// rekordbox can leave another track's cover in the `b` files (issue #470).
 /// OneLibrary names those, so with it they are made to match the `a` files,
 /// which keep whatever picture they hold.
+#[cfg(feature = "onelibrary")]
 #[test]
 fn b_files_with_another_picture_are_replaced_for_onelibrary() {
     let (root, mut opts) = library("b-files");
