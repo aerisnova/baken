@@ -65,6 +65,28 @@ impl std::fmt::Debug for Measure {
     }
 }
 
+/// Remembers what each audio copy on the stick was made from, so that a copy
+/// is kept for as long as its source stays the same. Without it the only
+/// evidence is the stick file's own time, which FAT makes unreliable.
+pub trait CopyRecord: Send + Sync {
+    /// Whether the copy at `usb_path` was made from the source as it is now;
+    /// `None` when nothing is known about that copy.
+    fn is_current(&self, usb_path: &str, source: &std::fs::Metadata) -> Option<bool>;
+    /// The whole copy at `usb_path` is on the stick. `source` was read before
+    /// the copy began, so a change made during it shows at the next export.
+    fn on_stick(&self, usb_path: &str, source: &std::fs::Metadata);
+}
+
+/// A caller's [`CopyRecord`].
+#[derive(Clone)]
+pub struct Copies(pub Arc<dyn CopyRecord>);
+
+impl std::fmt::Debug for Copies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Copies(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub xml: PathBuf,
@@ -104,6 +126,9 @@ pub struct Options {
     /// Tracks prepared in parallel; `None` is two, enough to hide symphonia's
     /// decoding behind the copy. A slower decoder needs more.
     pub workers: Option<usize>,
+    /// What the audio copies on the stick were made from; `None` judges them
+    /// by their time. A `--cdjsafe` transcode is always judged by its time.
+    pub copies: Option<Copies>,
 }
 
 /// Why [`plan`] left a track out. `Display` gives the English sentence the
@@ -273,6 +298,8 @@ pub struct Plan {
     pub measure: Option<Measure>,
     /// [`Options::workers`].
     pub workers: Option<usize>,
+    /// [`Options::copies`].
+    pub copies: Option<Copies>,
 }
 
 impl Plan {
@@ -729,6 +756,7 @@ pub fn plan(opts: &Options) -> Result<Plan> {
         browse,
         measure: opts.measure.clone(),
         workers: opts.workers,
+        copies: opts.copies.clone(),
     })
 }
 
@@ -1826,6 +1854,18 @@ fn write_track(
     }
     let existing = std::fs::metadata(&dest).ok().map(|m| m.len());
     let kept_before = report.kept;
+    let record = match (&plan.copies, &prepared.audio) {
+        (Some(Copies(copies)), Audio::Source) if !pt.source_offline => {
+            Some((copies, std::fs::metadata(&pt.source)?))
+        }
+        _ => None,
+    };
+    let is_current = || {
+        record
+            .as_ref()
+            .and_then(|(copies, source)| copies.is_current(&pt.device.usb_path, source))
+            .unwrap_or_else(|| newer_than_source(&dest, &pt.source))
+    };
     prepared.device.file_size = match (&prepared.audio, existing) {
         (Audio::OnStick, Some(size)) => {
             report.kept += 1;
@@ -1841,7 +1881,7 @@ fn write_track(
         }
         (Audio::Source, Some(size))
             if size == pt.device.file_size
-                && (pt.source_offline || newer_than_source(&dest, &pt.source))
+                && (pt.source_offline || is_current())
                 && same_pieces(&pt.source, &dest, size) =>
         {
             report.kept += 1;
@@ -1853,6 +1893,9 @@ fn write_track(
             size
         }
     };
+    if let Some((copies, source)) = &record {
+        copies.on_stick(&pt.device.usb_path, source);
+    }
     let anlz_dir = device_path(&plan.device, &pt.device.anlz_dir);
     std::fs::create_dir_all(&anlz_dir).map_err(StickError::at(&anlz_dir))?;
     for (kind, file) in &prepared.files {
