@@ -38,8 +38,31 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Remembers what each audio copy on the stick was made from, so that a copy
+/// is kept for as long as its source stays the same. Without it a copy is
+/// judged by its size and three pieces of its bytes, which a tag edit of the
+/// same length behind a large cover does not change.
+pub trait CopyRecord: Send + Sync {
+    /// Whether the copy at `usb_path` was made from the source as it is now;
+    /// `None` when nothing is known about that copy.
+    fn is_current(&self, usb_path: &str, source: &std::fs::Metadata) -> Option<bool>;
+    /// The whole copy at `usb_path` is on the stick. `source` was read before
+    /// the copy began, so a change made during it shows at the next export.
+    fn on_stick(&self, usb_path: &str, source: &std::fs::Metadata);
+}
+
+/// A caller's [`CopyRecord`].
+#[derive(Clone)]
+pub struct Copies(pub Arc<dyn CopyRecord>);
+
+impl std::fmt::Debug for Copies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Copies(..)")
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -74,6 +97,9 @@ pub struct Options {
     /// A browse file (issue #311, format in [`browse`]): the categories a
     /// player lists and the keys it sorts by, in place of the stick's.
     pub browse: Option<PathBuf>,
+    /// What the audio copies on the stick were made from; `None` judges them
+    /// by their bytes. A `--cdjsafe` transcode is always judged by its time.
+    pub copies: Option<Copies>,
 }
 
 /// Why [`plan`] left a track out. `Display` gives the English sentence the
@@ -239,6 +265,8 @@ pub struct Plan {
     /// [`Options::browse`], read and checked; [`Plan::preferences`] already
     /// holds its lists.
     pub browse: Option<browse::Browse>,
+    /// [`Options::copies`].
+    pub copies: Option<Copies>,
 }
 
 impl Plan {
@@ -688,6 +716,7 @@ pub fn plan(opts: &Options) -> Result<Plan> {
         artwork: opts.artwork,
         my_tags,
         browse,
+        copies: opts.copies.clone(),
     })
 }
 
@@ -1780,6 +1809,18 @@ fn write_track(
     }
     let existing = std::fs::metadata(&dest).ok().map(|m| m.len());
     let kept_before = report.kept;
+    let record = match (&plan.copies, &prepared.audio) {
+        (Some(Copies(copies)), Audio::Source) if !pt.source_offline => {
+            Some((copies, std::fs::metadata(&pt.source)?))
+        }
+        _ => None,
+    };
+    let is_current = || {
+        record
+            .as_ref()
+            .and_then(|(copies, source)| copies.is_current(&pt.device.usb_path, source))
+            .unwrap_or(true)
+    };
     prepared.device.file_size = match (&prepared.audio, existing) {
         (Audio::OnStick, Some(size)) => {
             report.kept += 1;
@@ -1794,7 +1835,9 @@ fn write_track(
             size
         }
         (Audio::Source, Some(size))
-            if size == pt.device.file_size && same_pieces(&pt.source, &dest, size) =>
+            if size == pt.device.file_size
+                && is_current()
+                && same_pieces(&pt.source, &dest, size) =>
         {
             report.kept += 1;
             size
@@ -1805,6 +1848,9 @@ fn write_track(
             size
         }
     };
+    if let Some((copies, source)) = &record {
+        copies.on_stick(&pt.device.usb_path, source);
+    }
     let anlz_dir = device_path(&plan.device, &pt.device.anlz_dir);
     std::fs::create_dir_all(&anlz_dir).map_err(StickError::at(&anlz_dir))?;
     for (kind, file) in &prepared.files {

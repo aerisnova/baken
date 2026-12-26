@@ -4,9 +4,12 @@
 //! return early without it.
 
 use baken_core::CancelToken;
-use baken_export::{export, plan, Options, Report};
+use baken_export::{export, plan, Copies, CopyRecord, Options, Report};
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// `secs` seconds of a 440 Hz sine as 16-bit stereo WAV at 44.1 kHz.
@@ -122,6 +125,80 @@ fn a_source_changed_at_the_same_size_is_copied_again() {
         std::fs::read(&source).unwrap()
     );
     assert_eq!(counts(&run(&opts)), (0, 0, 1));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn hours_ago(h: u64) -> SystemTime {
+    SystemTime::now() - Duration::from_secs(h * 3600)
+}
+
+#[derive(Default)]
+struct Record(Mutex<HashMap<String, (u64, SystemTime)>>);
+
+fn stamp(source: &Metadata) -> (u64, SystemTime) {
+    (source.len(), source.modified().unwrap())
+}
+
+impl CopyRecord for Record {
+    fn is_current(&self, usb_path: &str, source: &Metadata) -> Option<bool> {
+        let record = self.0.lock().unwrap();
+        record.get(usb_path).map(|made| *made == stamp(source))
+    }
+    fn on_stick(&self, usb_path: &str, source: &Metadata) {
+        let mut record = self.0.lock().unwrap();
+        record.insert(usb_path.to_string(), stamp(source));
+    }
+}
+
+/// With a record of its source a copy stays whatever the stick's clock says,
+/// and only a changed source or a changed copy is written again.
+#[test]
+fn a_recorded_copy_is_judged_by_its_source_not_by_its_time() {
+    let (root, mut opts, source) = setup("record", "t.wav", false);
+    std::fs::write(&source, wav(3)).unwrap();
+    let record = Arc::new(Record::default());
+    opts.copies = Some(Copies(record.clone()));
+    assert_eq!(counts(&run(&opts)), (1, 0, 0));
+    // seconds after the source changed, and with the stick's clock an hour off
+    assert_eq!(counts(&run(&opts)), (0, 0, 1));
+    let stick = on_stick(&opts);
+    for h in [1, 30] {
+        set_mtime(&stick, hours_ago(h));
+        assert_eq!(counts(&run(&opts)), (0, 0, 1));
+    }
+
+    // a same-size edit between the pieces, with a stick file that looks newer
+    edit(&source, 100_000..100_002);
+    set_mtime(&source, hours_ago(2));
+    assert_eq!(counts(&run(&opts)), (1, 0, 0));
+    assert_eq!(
+        std::fs::read(&stick).unwrap(),
+        std::fs::read(&source).unwrap()
+    );
+    assert_eq!(counts(&run(&opts)), (0, 0, 1));
+
+    // the copy changed on the stick
+    edit(&stick, 44..100);
+    assert_eq!(counts(&run(&opts)), (1, 0, 0));
+
+    // no record: the bytes decide once, and the kept copy is recorded
+    record.0.lock().unwrap().clear();
+    assert_eq!(counts(&run(&opts)), (0, 0, 1));
+    assert_eq!(record.0.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A copy that fails leaves the record as it was.
+#[test]
+fn a_failed_copy_is_not_recorded() {
+    let (root, mut opts, source) = setup("record-failed", "t.wav", false);
+    std::fs::write(&source, wav(3)).unwrap();
+    let record = Arc::new(Record::default());
+    opts.copies = Some(Copies(record.clone()));
+    std::fs::create_dir_all(on_stick(&opts)).unwrap();
+    let done = export(&plan(&opts).unwrap(), &(), &CancelToken::new());
+    assert!(done.map_or(true, |r| !r.failures.is_empty()));
+    assert!(record.0.lock().unwrap().is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
 
