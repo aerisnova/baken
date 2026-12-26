@@ -31,6 +31,7 @@ pub fn run(args: &ExpressportArgs) -> Result<()> {
         browse: args.browse.clone(),
         measure: None,
         workers: None,
+        copies: None,
     };
     let plan = plan(&opts)?;
     print_plan(&plan);
