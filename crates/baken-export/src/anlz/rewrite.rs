@@ -141,43 +141,104 @@ impl Mp3Audio {
 /// How far past a damaged spot the next frame is looked for.
 const RESYNC: usize = 64 * 1024;
 
+/// A file read through a window that moves with the reads. A DJ mix as an MP3
+/// is 200 MB and several workers scan one each, so the file is never held
+/// whole; it is not mapped either, since a drive unplugged during an export
+/// would then end the process instead of failing the track.
+struct Scan {
+    file: std::fs::File,
+    len: usize,
+    start: usize,
+    window: Vec<u8>,
+}
+
+impl Scan {
+    const WINDOW: usize = 256 * 1024;
+    /// Kept in front of a read, because the search for the next frame looks
+    /// one frame ahead and comes back.
+    const BEHIND: usize = 4096;
+
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        Ok(Self {
+            file,
+            len,
+            start: 0,
+            window: Vec::new(),
+        })
+    }
+
+    /// `n` bytes at `at`, or `None` when the file ends before them.
+    fn get(&mut self, at: usize, n: usize) -> std::io::Result<Option<&[u8]>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(end) = at.checked_add(n).filter(|&end| end <= self.len) else {
+            return Ok(None);
+        };
+        if at < self.start || end > self.start + self.window.len() {
+            self.start = at.saturating_sub(Self::BEHIND);
+            let size = Self::WINDOW
+                .max(end - self.start)
+                .min(self.len - self.start);
+            self.window.resize(size, 0);
+            self.file.seek(SeekFrom::Start(self.start as u64))?;
+            if let Err(e) = self.file.read_exact(&mut self.window) {
+                self.window.clear();
+                return Err(e);
+            }
+        }
+        Ok(Some(&self.window[at - self.start..end - self.start]))
+    }
+}
+
+/// Length and sample rate of the MPEG-1 Layer III frame at `at`, if one
+/// starts there.
+fn frame_at(data: &mut Scan, at: usize) -> std::io::Result<Option<(usize, u32)>> {
+    const BITRATES: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const RATES: [u32; 4] = [44100, 48000, 32000, 0];
+    let Some(h) = data.get(at, 4)? else {
+        return Ok(None);
+    };
+    let sync = h[0] == 0xff && (h[1] & 0xe0) == 0xe0;
+    let mpeg1_layer3 = (h[1] & 0x18) == 0x18 && (h[1] & 0x06) == 0x02;
+    let bitrate = BITRATES[(h[2] >> 4) as usize];
+    let rate = RATES[((h[2] >> 2) & 3) as usize];
+    Ok(
+        (sync && mpeg1_layer3 && bitrate != 0 && rate != 0).then(|| {
+            let len = 144 * bitrate * 1000 / rate + ((h[2] >> 1) & 1) as u32;
+            (len as usize, rate)
+        }),
+    )
+}
+
 /// Walk the MPEG audio frames of an MP3, skipping the ID3v2 tag and a
 /// Xing/Info header frame the way rekordbox does for its `PVBR` trailer.
 /// Only MPEG-1 Layer III is walked: an MPEG-2 file (22.05 or 24 kHz) counts
 /// no frames, since no rekordbox analysis of one has been seen to say what
 /// its trailer holds.
 pub fn mp3_audio(path: &Path) -> Result<Mp3Audio> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    scan_mp3(path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn scan_mp3(path: &Path) -> std::io::Result<Mp3Audio> {
+    let mut data = Scan::open(path)?;
+    let end = data.len;
     let mut pos = 0usize;
-    if data.starts_with(b"ID3") && data.len() > 10 {
+    let tag = data.get(0, 10)?.filter(|h| h.starts_with(b"ID3"));
+    if let Some(data) = tag.filter(|_| end > 10) {
         let size = ((data[6] as usize & 0x7f) << 21)
             | ((data[7] as usize & 0x7f) << 14)
             | ((data[8] as usize & 0x7f) << 7)
             | (data[9] as usize & 0x7f);
         pos = 10 + size;
     }
-    // Length and sample rate of the MPEG-1 Layer III frame at `at`, if one
-    // starts there.
-    let frame_at = |at: usize| -> Option<(usize, u32)> {
-        const BITRATES: [u32; 16] = [
-            0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-        ];
-        const RATES: [u32; 4] = [44100, 48000, 32000, 0];
-        let h = data.get(at..at + 4)?;
-        let sync = h[0] == 0xff && (h[1] & 0xe0) == 0xe0;
-        let mpeg1_layer3 = (h[1] & 0x18) == 0x18 && (h[1] & 0x06) == 0x02;
-        let bitrate = BITRATES[(h[2] >> 4) as usize];
-        let rate = RATES[((h[2] >> 2) & 3) as usize];
-        (sync && mpeg1_layer3 && bitrate != 0 && rate != 0).then(|| {
-            let len = 144 * bitrate * 1000 / rate + ((h[2] >> 1) & 1) as u32;
-            (len as usize, rate)
-        })
-    };
     let mut audio = Mp3Audio::default();
     let mut first = true;
     let mut header_frames = None;
-    while pos + 4 <= data.len() {
-        let Some((len, rate)) = frame_at(pos) else {
+    while pos + 4 <= end {
+        let Some((len, rate)) = frame_at(&mut data, pos)? else {
             if audio.frames == 0 {
                 pos += 1; // junk before the first frame
                 continue;
@@ -187,12 +248,17 @@ pub fn mp3_audio(path: &Path) -> Result<Mp3Audio> {
             // or ends the file, so that a sync pattern inside a trailing tag
             // is not counted. Without this the count stopped here and the
             // `PVBR` trailer came out short (issue #333).
-            let next = (pos + 1..data.len().min(pos + RESYNC)).find(|&at| {
-                frame_at(at).is_some_and(|(len, rate)| {
-                    rate == audio.sample_rate
-                        && (at + len == data.len() || frame_at(at + len).is_some())
-                })
-            });
+            let mut next = None;
+            for at in pos + 1..end.min(pos + RESYNC) {
+                if let Some((len, rate)) = frame_at(&mut data, at)? {
+                    if rate == audio.sample_rate
+                        && (at + len == end || frame_at(&mut data, at + len)?.is_some())
+                    {
+                        next = Some(at);
+                        break;
+                    }
+                }
+            }
             match next {
                 Some(at) => {
                     pos = at;
@@ -203,7 +269,7 @@ pub fn mp3_audio(path: &Path) -> Result<Mp3Audio> {
         };
         if first {
             first = false;
-            let body = &data[pos..(pos + len).min(data.len())];
+            let body = data.get(pos, len.min(end - pos))?.unwrap_or_default();
             if let Some(at) = body.windows(4).position(|w| w == b"Xing" || w == b"Info") {
                 header_frames = xing_frames(&body[at..]);
                 pos += len;
@@ -216,7 +282,7 @@ pub fn mp3_audio(path: &Path) -> Result<Mp3Audio> {
         pos += len;
     }
     // ffmpeg's count leaves the Info frame out, like the walk above
-    audio.complete = pos <= data.len() && audio.frames > 0 && header_frames == Some(audio.frames);
+    audio.complete = pos <= end && audio.frames > 0 && header_frames == Some(audio.frames);
     Ok(audio)
 }
 
@@ -234,6 +300,29 @@ fn xing_frames(tag: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::anlz::section::section;
+
+    /// The window gives the bytes of the file wherever a read falls, forward,
+    /// back and over its edges, and nothing past the end.
+    #[test]
+    fn a_scan_reads_what_the_file_holds() {
+        let data: Vec<u8> = (0..Scan::WINDOW * 2 + 777)
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let path = std::env::temp_dir().join(format!("baken-scan-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        let mut scan = Scan::open(&path).unwrap();
+        let edges = [0, Scan::BEHIND, Scan::WINDOW, 2 * Scan::WINDOW, data.len()];
+        for edge in edges.into_iter().chain(edges.into_iter().rev()) {
+            for at in edge.saturating_sub(5)..edge + 5 {
+                for n in [0, 1, 4, 1441, Scan::WINDOW + 9] {
+                    let held = data.get(at..at + n);
+                    assert_eq!(scan.get(at, n).unwrap(), held, "{n} bytes at {at}");
+                }
+            }
+        }
+        assert!(scan.window.len() <= Scan::WINDOW + Scan::BEHIND + 9);
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// Issue #374: 51 ms later is 51 ms on every beat and 8 columns of
     /// silence before the scrolling waveforms.
